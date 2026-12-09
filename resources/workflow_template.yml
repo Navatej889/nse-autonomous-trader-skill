@@ -1,0 +1,96 @@
+name: Autonomous NSE Trading Desk
+
+on:
+  schedule:
+    # 06:00 AM IST (00:30 UTC) Mon-Fri: Pre-market news & health audit
+    - cron: '30 0 * * 1-5'
+    # Every 10 minutes across NSE market window (09:10 - 15:30 IST) Mon-Fri
+    - cron: '40,50 3 * * 1-5'
+    - cron: '*/10 4-9 * * 1-5'
+    - cron: '0,10,20,30 10 * * 1-5'
+    # 04:00 PM IST (10:30 UTC) Mon-Fri: Closing performance report
+    - cron: '30 10 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Which action to run manually'
+        required: true
+        default: 'sentinel'
+        type: choice
+        options:
+          - sentinel
+          - audit
+          - report
+          - all
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nse-autonomous-trader-state
+  cancel-in-progress: false
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Kolkata
+      PYTHONUNBUFFERED: '1'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run 06:00 AM IST Pre-Market Audit
+        if: |
+          github.event.schedule == '30 0 * * 1-5' ||
+          (github.event_name == 'workflow_dispatch' && (inputs.mode == 'audit' || inputs.mode == 'all'))
+        run: python3 trader/autopilot.py --audit
+
+      - name: Run 10-Minute Intraday Market Sentinel
+        if: |
+          github.event.schedule == '40,50 3 * * 1-5' ||
+          github.event.schedule == '*/10 4-9 * * 1-5' ||
+          github.event.schedule == '0,10,20,30 10 * * 1-5' ||
+          (github.event_name == 'workflow_dispatch' && (inputs.mode == 'sentinel' || inputs.mode == 'all'))
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'trader')
+          import market_sentinel as ms
+
+          force = "${{ github.event_name }}" == "workflow_dispatch"
+          if force or ms.is_nse_market_hours():
+              ms.run_sentinel_cycle()
+          else:
+              print("Outside NSE market hours (09:05-15:35 IST Mon-Fri); skipping sentinel cycle.")
+          PY
+
+      - name: Run 04:00 PM IST Closing Report
+        if: |
+          github.event.schedule == '30 10 * * 1-5' ||
+          (github.event_name == 'workflow_dispatch' && (inputs.mode == 'report' || inputs.mode == 'all'))
+        run: python3 trader/autopilot.py --report
+
+      - name: Commit and push updated state & logs
+        run: |
+          git config user.name "nse-autonomous-trader[bot]"
+          git config user.email "actions@users.noreply.github.com"
+          git add trader/portfolio_penny.json trader/portfolio_high_value.json \
+                  trader/session_trades.json trader/daily_report.md \
+                  trader/autopilot.log trader/autonomous_actions.log
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(trader): automated update ($(date +'%Y-%m-%d %H:%M IST'))"
+            BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+            git pull --rebase origin "$BRANCH"
+            git push origin "HEAD:$BRANCH"
+          else
+            echo "No state or log changes to commit."
+          fi

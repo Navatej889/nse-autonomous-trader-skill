@@ -1,0 +1,23 @@
+{
+  "budget": 100000,
+  "currency": "INR",
+  "cash_buffer_pct": 0,
+  "max_position_pct": 50,
+  "hard_stop_loss_pct": -2.5,
+  "profit_ratchet_tiers": [
+    {"gain_pct": 4.0, "lock_pct": 1.5},
+    {"gain_pct": 8.0, "lock_pct": 5.0},
+    {"gain_pct": 15.0, "lock_pct": 11.0},
+    {"gain_pct": 22.0, "lock_pct": 17.0}
+  ],
+  "require_stop": true,
+  "no_entries_before": "09:15",
+  "no_entries_after": "15:25",
+  "flat_by": "15:30",
+  "fractional": false,
+  "paper": true,
+  "blocked": [],
+  "allow_options": false,
+  "allow_margin": false,
+  "allow_short": false
+}
