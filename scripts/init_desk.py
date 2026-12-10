@@ -17,6 +17,7 @@ TRADER_PY_FILES = [
     'news_monitor.py',
     'dashboard.py',
     'swap_stock.py',
+    'github_watchdog.py',
 ]
 
 
