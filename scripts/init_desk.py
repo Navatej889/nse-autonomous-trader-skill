@@ -10,6 +10,7 @@ RESOURCES_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, '..', 'resources'))
 
 TRADER_PY_FILES = [
     'news_fetcher.py',
+    'ai_advisor.py',
     'market_sentinel.py',
     'autopilot.py',
     'portfolio_tracker.py',
@@ -74,11 +75,16 @@ def init_desk(target_dir, capital=100000.0, github_actions=False, force=False):
         os.path.join(target_dir, 'README.md'),
         force=force,
     )
+    _copy_if_needed(
+        os.path.join(RESOURCES_DIR, 'GEMINI_TEMPLATE.md'),
+        os.path.join(target_dir, 'GEMINI.md'),
+        force=force,
+    )
 
     gitignore_path = os.path.join(target_dir, '.gitignore')
     if not os.path.exists(gitignore_path) or force:
         with open(gitignore_path, 'w', encoding='utf-8') as f:
-            f.write('__pycache__/\n*.pyc\n.DS_Store\n')
+            f.write('__pycache__/\n*.pyc\n.DS_Store\ntrader/watchdog.log\n')
 
     if github_actions:
         wf_dir = os.path.join(target_dir, '.github', 'workflows')

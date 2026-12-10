@@ -7,6 +7,14 @@ import sys
 import os
 
 from news_fetcher import fetch_stock_headlines
+from ai_advisor import (
+    apply_ai_portfolio_decisions,
+    choose_reinvestment_pick,
+    get_due_intraday_window,
+    mark_intraday_window_done,
+    review_market_and_portfolios,
+    verify_bad_news_with_gemini,
+)
 
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -27,8 +35,9 @@ NEGATIVE_KEYWORDS = [
 
 LOG_FILE = os.path.join(BASE_DIR, 'autonomous_actions.log')
 ACTIONS_JSON = os.path.join(BASE_DIR, 'session_trades.json')
+AI_STATE_JSON = os.path.join(BASE_DIR, 'ai_state.json')
 
-# Populate with uncorrelated replacement candidates per portfolio, e.g.:
+# Optional extra replacement candidates per portfolio, e.g.:
 # {'ticker': 'SYMBOL.NS', 'name': 'Company Name'}
 REPLACEMENT_POOLS = {
     'Portfolio 1: High-Momentum Value & Decoupled Midcaps': [],
@@ -92,34 +101,33 @@ def fetch_breaking_news(query, ticker=None):
 
 def try_auto_reinvest(p_name, data):
     pool = REPLACEMENT_POOLS.get(p_name, [])
-    current_tickers = [h['ticker'] for h in data['holdings']]
     cash = data.get('cash_reserve', 0.0)
-    if cash < 8000 or not pool:
+    if cash < 8000:
         return
-    for candidate in pool:
-        if candidate['ticker'] not in current_tickers:
-            bad_news, _, news_err = fetch_breaking_news(
-                f"{candidate['name']} stock India", ticker=candidate['ticker']
-            )
-            if not bad_news and not news_err:
-                price = fetch_price(candidate['ticker'])
-                if price and price > 0 and price <= cash:
-                    qty = int(cash // price)
-                    if qty > 0:
-                        allocated = round(qty * price, 2)
-                        data['cash_reserve'] = round(cash - allocated, 2)
-                        new_h = {
-                            'ticker': candidate['ticker'],
-                            'name': candidate['name'],
-                            'cmp': price,
-                            'qty': qty,
-                            'allocated': allocated,
-                            'note': 'Auto-reinvested from freed capital'
-                        }
-                        data['holdings'].append(new_h)
-                        log(f"🔄 AUTO-REINVESTMENT: Bought {qty} shares of {candidate['ticker']} ({candidate['name']}) @ ₹{price:.2f} (Allocated ₹{allocated:.2f})")
-                        record_trade_action(p_name, 'BUY_AUTO_REINVEST', candidate['ticker'], qty, price, 'Continuous capital redeployment')
-                        break
+    pick = choose_reinvestment_pick(
+        p_name, data['holdings'], cash, extra_pool=pool, log_fn=log
+    )
+    if not pick or pick['qty'] <= 0:
+        return
+    allocated = round(pick['qty'] * pick['price'], 2)
+    data['cash_reserve'] = round(cash - allocated, 2)
+    new_h = {
+        'ticker': pick['ticker'],
+        'name': pick['name'],
+        'cmp': pick['price'],
+        'qty': pick['qty'],
+        'allocated': allocated,
+        'note': f"Auto-reinvested ({pick['source']}): {pick['rationale']}"
+    }
+    data['holdings'].append(new_h)
+    log(
+        f"🔄 AUTO-REINVESTMENT ({pick['source']}): Bought {pick['qty']} shares of "
+        f"{pick['ticker']} ({pick['name']}) @ ₹{pick['price']:.2f} (Allocated ₹{allocated:.2f}) — {pick['rationale']}"
+    )
+    record_trade_action(
+        p_name, 'BUY_AUTO_REINVEST', pick['ticker'], pick['qty'], pick['price'],
+        f"{pick['source']}: {pick['rationale']}"
+    )
 
 
 def audit_and_manage_portfolio(portfolio_path):
@@ -147,9 +155,9 @@ def audit_and_manage_portfolio(portfolio_path):
         pnl_pct = ((curr_price - buy_price) / buy_price) * 100
         qty = h['qty']
 
-        # Rule 1: Intraday News Shock Check
+        # Rule 1: Intraday News Shock Check (verified by Gemini to avoid false positives)
         has_bad_news, bad_headline, news_err = fetch_breaking_news(f"{h['name']} stock India", ticker=ticker)
-        if has_bad_news:
+        if has_bad_news and verify_bad_news_with_gemini(ticker, h['name'], bad_headline, log_fn=log):
             sale_val = round(qty * curr_price, 2)
             cash_delta += sale_val
             swaps_or_sales += 1
@@ -229,10 +237,27 @@ def run_sentinel_cycle():
     log("=================================================================")
     log("  AUTONOMOUS SENTINEL: RUNNING INTRADAY SCAN & RISK AUDIT")
     log("=================================================================")
+    p1_path = os.path.join(BASE_DIR, 'portfolio_penny.json')
+    p2_path = os.path.join(BASE_DIR, 'portfolio_high_value.json')
     log("▶ Auditing Portfolio 1...")
-    audit_and_manage_portfolio(os.path.join(BASE_DIR, 'portfolio_penny.json'))
+    p1 = audit_and_manage_portfolio(p1_path)
     log("\n▶ Auditing Portfolio 2...")
-    audit_and_manage_portfolio(os.path.join(BASE_DIR, 'portfolio_high_value.json'))
+    p2 = audit_and_manage_portfolio(p2_path)
+
+    due_window = get_due_intraday_window(AI_STATE_JSON)
+    if due_window:
+        log(f"\n▶ Running scheduled Gemini AI Market Review ({due_window})...")
+        review = review_market_and_portfolios(
+            p1,
+            p2,
+            p1_extra=REPLACEMENT_POOLS.get(p1['name']),
+            p2_extra=REPLACEMENT_POOLS.get(p2['name']),
+            mode=due_window,
+            log_fn=log,
+        )
+        apply_ai_portfolio_decisions(p1_path, p2_path, review, log_fn=log, record_fn=record_trade_action)
+        mark_intraday_window_done(AI_STATE_JSON, due_window, model_used=review.get('model'))
+
     log("-----------------------------------------------------------------")
     log("Audit completed successfully. All active positions monitored.\n")
 

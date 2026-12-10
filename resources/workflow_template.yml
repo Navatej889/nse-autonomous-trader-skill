@@ -2,14 +2,14 @@ name: Autonomous NSE Trading Desk
 
 on:
   schedule:
-    # 06:00 AM IST (00:30 UTC) Mon-Fri: Pre-market news & health audit
-    - cron: '30 0 * * 1-5'
-    # Every 10 minutes across NSE market window (09:10 - 15:30 IST) Mon-Fri
-    - cron: '40,50 3 * * 1-5'
-    - cron: '*/10 4-9 * * 1-5'
-    - cron: '0,10,20,30 10 * * 1-5'
-    # 04:00 PM IST (10:30 UTC) Mon-Fri: Closing performance report
-    - cron: '30 10 * * 1-5'
+    # 05:47 AM IST (00:17 UTC) Mon-Fri: Pre-market news & health audit
+    - cron: '17 0 * * 1-5'
+    # Every 10 minutes across NSE market window (09:04 - 15:44 IST) Mon-Fri
+    - cron: '34,44,54 3 * * 1-5'
+    - cron: '4,14,24,34,44,54 4-9 * * 1-5'
+    - cron: '4,14 10 * * 1-5'
+    # 04:04 PM IST (10:34 UTC) Mon-Fri: Closing performance report
+    - cron: '34 10 * * 1-5'
   workflow_dispatch:
     inputs:
       mode:
@@ -21,7 +21,9 @@ on:
           - sentinel
           - audit
           - report
+          - review
           - all
+          - ai-check
 
 permissions:
   contents: write
@@ -36,6 +38,7 @@ jobs:
     env:
       TZ: Asia/Kolkata
       PYTHONUNBUFFERED: '1'
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
     steps:
       - name: Checkout repository
@@ -50,21 +53,29 @@ jobs:
 
       - name: Run 06:00 AM IST Pre-Market Audit
         if: |
-          github.event.schedule == '30 0 * * 1-5' ||
+          github.event.schedule == '17 0 * * 1-5' ||
           (github.event_name == 'workflow_dispatch' && (inputs.mode == 'audit' || inputs.mode == 'all'))
         run: python3 trader/autopilot.py --audit
 
-      - name: Run 10-Minute Intraday Market Sentinel
+      - name: Run 10-Minute Intraday Market Sentinel (with Pre-Market Catch-Up)
         if: |
-          github.event.schedule == '40,50 3 * * 1-5' ||
-          github.event.schedule == '*/10 4-9 * * 1-5' ||
-          github.event.schedule == '0,10,20,30 10 * * 1-5' ||
+          github.event.schedule == '34,44,54 3 * * 1-5' ||
+          github.event.schedule == '4,14,24,34,44,54 4-9 * * 1-5' ||
+          github.event.schedule == '4,14 10 * * 1-5' ||
           (github.event_name == 'workflow_dispatch' && (inputs.mode == 'sentinel' || inputs.mode == 'all'))
         run: |
           python3 - <<'PY'
-          import sys
+          import datetime, os, sys
           sys.path.insert(0, 'trader')
+          import ai_advisor
+          import autopilot
           import market_sentinel as ms
+
+          ist_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+          state_path = os.path.join('trader', 'ai_state.json')
+          if ist_now.weekday() < 5 and not ai_advisor.is_window_done(state_path, 'pre_market_6am') and ist_now.hour < 10:
+              print("Pre-market audit missed earlier cron; running catch-up audit before open...")
+              autopilot.run_6am_audit()
 
           force = "${{ github.event_name }}" == "workflow_dispatch"
           if force or ms.is_nse_market_hours():
@@ -75,14 +86,60 @@ jobs:
 
       - name: Run 04:00 PM IST Closing Report
         if: |
-          github.event.schedule == '30 10 * * 1-5' ||
+          github.event.schedule == '34 10 * * 1-5' ||
           (github.event_name == 'workflow_dispatch' && (inputs.mode == 'report' || inputs.mode == 'all'))
         run: python3 trader/autopilot.py --report
+
+      - name: Run Gemini Maximize-Profits Portfolio Review
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'review'
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, 'trader')
+          import ai_advisor
+          import market_sentinel as ms
+
+          p1_path = os.path.join('trader', 'portfolio_penny.json')
+          p2_path = os.path.join('trader', 'portfolio_high_value.json')
+          with open(p1_path, 'r', encoding='utf-8') as f:
+              p1 = json.load(f)
+          with open(p2_path, 'r', encoding='utf-8') as f:
+              p2 = json.load(f)
+          review = ai_advisor.review_market_and_portfolios(
+              p1, p2,
+              p1_extra=ms.REPLACEMENT_POOLS.get(p1['name']),
+              p2_extra=ms.REPLACEMENT_POOLS.get(p2['name']),
+              mode='maximize_profits_audit',
+              log_fn=ms.log,
+          )
+          ai_advisor.apply_ai_portfolio_decisions(
+              p1_path, p2_path, review, log_fn=ms.log, record_fn=ms.record_trade_action
+          )
+          PY
+
+      - name: Dry-Run Gemini AI Advisor Check
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'ai-check'
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          sys.path.insert(0, 'trader')
+          import ai_advisor
+
+          with open('trader/portfolio_penny.json', 'r', encoding='utf-8') as f:
+              p1 = json.load(f)
+          with open('trader/portfolio_high_value.json', 'r', encoding='utf-8') as f:
+              p2 = json.load(f)
+          review = ai_advisor.review_market_and_portfolios(p1, p2, mode='dry_run_check', log_fn=print)
+          print("AI_DRY_RUN_REVIEW:", json.dumps(review, indent=2))
+          if not str(review.get('model', '')).startswith('gemini:'):
+              raise SystemExit("Gemini AI did not respond (used fallback instead).")
+          PY
 
       - name: Commit and push updated state & logs
         run: |
           git config user.name "nse-autonomous-trader[bot]"
           git config user.email "actions@users.noreply.github.com"
+          git add -f trader/ai_state.json || true
           git add trader/portfolio_penny.json trader/portfolio_high_value.json \
                   trader/session_trades.json trader/daily_report.md \
                   trader/autopilot.log trader/autonomous_actions.log
