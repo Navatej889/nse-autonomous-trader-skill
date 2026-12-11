@@ -2,7 +2,7 @@ name: Autonomous NSE Trading Desk
 
 on:
   schedule:
-    # 05:47 AM IST (00:17 UTC) Mon-Fri: Pre-market news & health audit
+    # 05:47 AM IST (00:17 UTC) Mon-Fri: Pre-market news & health audit (off-:00/:30 to avoid GitHub cron load)
     - cron: '17 0 * * 1-5'
     # Every 10 minutes across NSE market window (09:04 - 15:44 IST) Mon-Fri
     - cron: '34,44,54 3 * * 1-5'
@@ -105,15 +105,17 @@ jobs:
               p1 = json.load(f)
           with open(p2_path, 'r', encoding='utf-8') as f:
               p2 = json.load(f)
+          state_path = os.path.join('trader', 'ai_state.json')
           review = ai_advisor.review_market_and_portfolios(
               p1, p2,
               p1_extra=ms.REPLACEMENT_POOLS.get(p1['name']),
               p2_extra=ms.REPLACEMENT_POOLS.get(p2['name']),
               mode='maximize_profits_audit',
               log_fn=ms.log,
+              state_path=state_path,
           )
           ai_advisor.apply_ai_portfolio_decisions(
-              p1_path, p2_path, review, log_fn=ms.log, record_fn=ms.record_trade_action
+              p1_path, p2_path, review, log_fn=ms.log, record_fn=ms.record_trade_action, state_path=state_path
           )
           PY
 
@@ -129,7 +131,9 @@ jobs:
               p1 = json.load(f)
           with open('trader/portfolio_high_value.json', 'r', encoding='utf-8') as f:
               p2 = json.load(f)
-          review = ai_advisor.review_market_and_portfolios(p1, p2, mode='dry_run_check', log_fn=print)
+          review = ai_advisor.review_market_and_portfolios(
+              p1, p2, mode='dry_run_check', log_fn=print, state_path='trader/ai_state.json'
+          )
           print("AI_DRY_RUN_REVIEW:", json.dumps(review, indent=2))
           if not str(review.get('model', '')).startswith('gemini:'):
               raise SystemExit("Gemini AI did not respond (used fallback instead).")

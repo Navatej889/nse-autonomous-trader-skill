@@ -1,16 +1,13 @@
-"""Silent local watchdog for GitHub Actions NSE Autonomous Trader.
+"""Silent Windows/local watchdog for GitHub Actions NSE Autonomous Trader.
 
-Auto-detects the GitHub owner/repo from `git remote get-url origin` (or
-NSE_GITHUB_REPO env var). Runs via pythonw.exe / CREATE_NO_WINDOW so no
-console windows appear on Windows, and triggers workflow_dispatch only if
-GitHub's native cron missed a scheduled window.
+Checks recent runs of autonomous-trader.yml via GitHub CLI (`gh`) using
+CREATE_NO_WINDOW so no console windows appear. If GitHub's native cron
+skipped a scheduled window, triggers workflow_dispatch automatically.
 """
 
 import datetime
 import json
 import os
-import re
-import shutil
 import subprocess
 import sys
 
@@ -25,6 +22,7 @@ WORKFLOW_FILE = 'autonomous-trader.yml'
 
 
 def _find_exe(name, extra_paths=()):
+    import shutil
     found = shutil.which(name)
     if found:
         return found
@@ -58,10 +56,9 @@ def log(msg):
 
 def _run_silent(args, timeout=30):
     env = os.environ.copy()
-    for exe in (GIT_EXE, GH_EXE):
-        d = os.path.dirname(exe)
-        if d and os.path.isdir(d) and d not in env.get('PATH', ''):
-            env['PATH'] = d + os.pathsep + env.get('PATH', '')
+    git_dir = os.path.dirname(GIT_EXE)
+    if os.path.isdir(git_dir):
+        env['PATH'] = git_dir + os.pathsep + env.get('PATH', '')
     return subprocess.run(
         args,
         cwd=REPO_DIR,
@@ -76,6 +73,7 @@ def _run_silent(args, timeout=30):
 
 
 def _detect_repo_and_branch():
+    import re
     repo_slug = os.environ.get('NSE_GITHUB_REPO', '').strip()
     if not repo_slug:
         proc = _run_silent([GIT_EXE, 'remote', 'get-url', 'origin'], timeout=10)
@@ -95,7 +93,7 @@ def _get_recent_runs(repo_slug):
         GH_EXE, 'run', 'list',
         '--repo', repo_slug,
         '--workflow', WORKFLOW_FILE,
-        '--limit', '5',
+        '--limit', '25',
         '--json', 'databaseId,status,conclusion,event,createdAt',
     ])
     if proc.returncode != 0:
@@ -148,6 +146,7 @@ def main():
         latest_dt = _parse_iso_utc(latest['createdAt'])
         latest_age_min = (now - latest_dt).total_seconds() / 60.0
 
+    # Sync local repo whenever a recent completed cloud run exists
     if latest and latest.get('status') == 'completed':
         _sync_local_repo(branch)
 
@@ -168,22 +167,33 @@ def main():
 
     hm = now.hour * 60 + now.minute
     today = now.date()
+    ran_today_in_window = False
 
-    if mode_arg == 'audit' or (mode_arg == 'auto' and 350 <= hm <= 540):
-        if not force and any(_parse_iso_utc(r['createdAt']).date() == today and _parse_iso_utc(r['createdAt']).hour < 9 for r in runs):
+    if mode_arg == 'audit' or (mode_arg == 'auto' and 350 <= hm <= 540):  # 05:50 - 09:00 IST
+        for r in runs:
+            dt = _parse_iso_utc(r['createdAt'])
+            if dt.date() == today and dt.hour < 9:
+                ran_today_in_window = True
+                break
+        if not force and ran_today_in_window:
             log(f"OK: pre-market run already occurred today ({latest['databaseId']}).")
         else:
             _trigger_mode(repo_slug, branch, 'audit', 'manual demo run' if force else 'no pre-market GitHub run seen today')
         return
 
-    if mode_arg == 'report' or (mode_arg == 'auto' and 960 <= hm <= 1005):
-        if not force and any(_parse_iso_utc(r['createdAt']).date() == today and (_parse_iso_utc(r['createdAt']).hour * 60 + _parse_iso_utc(r['createdAt']).minute) >= 955 for r in runs):
+    if mode_arg == 'report' or (mode_arg == 'auto' and 960 <= hm <= 1005):  # 16:00 - 16:45 IST
+        for r in runs:
+            dt = _parse_iso_utc(r['createdAt'])
+            if dt.date() == today and (dt.hour * 60 + dt.minute) >= 955:
+                ran_today_in_window = True
+                break
+        if not force and ran_today_in_window:
             log(f"OK: closing report run already occurred today ({latest['databaseId']}).")
         else:
             _trigger_mode(repo_slug, branch, 'report', 'manual demo run' if force else 'no post-close GitHub run seen today')
         return
 
-    if mode_arg == 'sentinel' or (mode_arg == 'auto' and 545 <= hm <= 940):
+    if mode_arg == 'sentinel' or (mode_arg == 'auto' and 545 <= hm <= 940):  # 09:05 - 15:40 IST
         if not force and latest and (latest.get('status') in ('queued', 'in_progress') or (latest_age_min is not None and latest_age_min < 12.0)):
             log(
                 f"OK: GitHub run {latest['databaseId']} active/recent "
@@ -191,7 +201,8 @@ def main():
             )
         else:
             age_desc = f'{latest_age_min:.1f}m ago' if latest_age_min is not None else 'never'
-            _trigger_mode(repo_slug, branch, 'sentinel', 'manual demo run' if force else f'no GitHub run in last 12m (last: {age_desc})')
+            reason = 'manual demo run' if force else f'no GitHub run in last 12m (last: {age_desc})'
+            _trigger_mode(repo_slug, branch, 'sentinel', reason)
         return
 
     log(f'IDLE: outside NSE check windows ({now.strftime("%H:%M IST")}).')
